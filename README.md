@@ -42,7 +42,7 @@ digest and labelled with:
 - product repository, ref, and source SHA;
 - development-image digest;
 - wheel build key and carrier digest;
-- packaging-patch SHA-256;
+- packaging-transform SHA-256;
 - CUDA architecture and output platform;
 - build-control workflow SHA.
 
