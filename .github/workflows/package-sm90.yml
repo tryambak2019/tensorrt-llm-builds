@@ -1,0 +1,288 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Package and test pinned TensorRT-LLM SM90 image
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repository:
+        description: Allowlisted public TensorRT-LLM source repository
+        required: true
+        default: tryambak2019/TensorRT-LLM
+      source_ref:
+        description: Product source ref
+        required: true
+        default: tensortllm-wide-ep-ft-m1-product
+      source_sha:
+        description: Exact product source SHA
+        required: true
+        default: d93f07bc00a17aaa6f089f44b2c9960b195d975f
+      devel_image:
+        description: Digest-pinned public development image from prepare.env
+        required: true
+      build_key:
+        description: Deterministic SM90 build key from prepare.env
+        required: true
+      wheel_image:
+        description: Digest-pinned wheel carrier published by the local compile step
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: tensorrt-llm-sm90-package-${{ inputs.source_sha }}-${{ inputs.build_key }}
+  cancel-in-progress: false
+
+env:
+  BUILD_PROTOCOL_VERSION: '2'
+  CUDA_ARCHITECTURES: '90'
+
+jobs:
+  package-test:
+    name: Package wheel and run no-GPU Stage 0
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    steps:
+      - name: Validate immutable inputs and trust boundary
+        shell: bash
+        env:
+          BUILD_KEY: ${{ inputs.build_key }}
+          DEVEL_IMAGE: ${{ inputs.devel_image }}
+          REQUESTED_SOURCE_REF: ${{ inputs.source_ref }}
+          REQUESTED_SOURCE_REPOSITORY: ${{ inputs.source_repository }}
+          REQUESTED_SOURCE_SHA: ${{ inputs.source_sha }}
+          WHEEL_IMAGE: ${{ inputs.wheel_image }}
+        run: |
+          set -euo pipefail
+          case "$REQUESTED_SOURCE_REPOSITORY" in
+            NVIDIA/TensorRT-LLM|tryambak2019/TensorRT-LLM) ;;
+            *) echo "Source repository is outside the trust boundary." >&2; exit 1 ;;
+          esac
+          [[ "$REQUESTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$REQUESTED_SOURCE_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$ ]]
+          [[ "$REQUESTED_SOURCE_REF" != *..* ]]
+          [[ "$BUILD_KEY" =~ ^sm90-amd64-[0-9a-f]{64}$ ]]
+
+          owner=$(printf '%s' '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')
+          devel_pattern="^ghcr.io/${owner}/tensorrt-llm-devel-amd64:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$"
+          wheel_pattern="^ghcr.io/${owner}/tensorrt-llm-wheel-sm90-amd64:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$"
+          [[ "$DEVEL_IMAGE" =~ $devel_pattern ]]
+          [[ "$WHEEL_IMAGE" =~ $wheel_pattern ]]
+
+          devel_digest=${DEVEL_IMAGE##*@}
+          identity=$(printf '%s\n' \
+            "protocol=${BUILD_PROTOCOL_VERSION}" \
+            "repository=${REQUESTED_SOURCE_REPOSITORY}" \
+            "source=${REQUESTED_SOURCE_SHA}" \
+            "platform=linux/amd64" \
+            "cuda=${CUDA_ARCHITECTURES}" \
+            "devel=${devel_digest}")
+          digest=$(printf '%s' "$identity" | sha256sum | awk '{print $1}')
+          expected="sm90-amd64-${digest}"
+          if [[ "$BUILD_KEY" != "$expected" ]]; then
+            echo "Build key does not match the immutable inputs." >&2
+            exit 1
+          fi
+
+      - name: Check out build-control source
+        uses: actions/checkout@v6
+        with:
+          path: control
+
+      - name: Check out pinned product source
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ inputs.source_repository }}
+          ref: ${{ inputs.source_ref }}
+          path: source
+          fetch-depth: 1
+          submodules: recursive
+          lfs: true
+
+      - name: Verify exact product source and define output image
+        id: identity
+        shell: bash
+        working-directory: source
+        env:
+          REQUESTED_SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          test "$actual" = "$REQUESTED_SOURCE_SHA"
+          test -z "$(git status --short)"
+          owner=$(printf '%s' '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')
+          short_sha=${actual:0:12}
+          version=$(python3 -c 'from pathlib import Path; scope = {}; exec(Path("tensorrt_llm/version.py").read_text(), scope); print(scope["__version__"])')
+          runtime_image="ghcr.io/${owner}/tensorrt-llm-wide-ep-ft-sm90:source-${short_sha}-run-${{ github.run_id }}-${{ github.run_attempt }}"
+          packaging_transform_sha=$(sha256sum "$GITHUB_WORKSPACE/control/scripts/apply_external_wheel_stage.py" | awk '{print $1}')
+          echo "runtime_image=$runtime_image" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$short_sha" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "packaging_transform_sha=$packaging_transform_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Reclaim runner disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          docker system df
+          df -h /
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Extract wheel carrier for provenance verification
+        shell: bash
+        env:
+          WHEEL_IMAGE: ${{ inputs.wheel_image }}
+        run: |
+          set -euo pipefail
+          wheel_root="$RUNNER_TEMP/tensorrt-llm-sm90/wheel-root"
+          mkdir -p "$wheel_root"
+          docker buildx build \
+            --file control/docker/Dockerfile.extract-wheel \
+            --build-arg "WHEEL_IMAGE=${WHEEL_IMAGE}" \
+            --output "type=local,dest=${wheel_root}" \
+            control/docker
+
+      - name: Verify wheel provenance
+        shell: bash
+        env:
+          EXPECTED_BUILD_KEY: ${{ inputs.build_key }}
+          EXPECTED_DEVEL_IMAGE: ${{ inputs.devel_image }}
+          EXPECTED_SOURCE_REPOSITORY: ${{ inputs.source_repository }}
+          EXPECTED_SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          wheel_dir="$RUNNER_TEMP/tensorrt-llm-sm90/wheel-root/src/tensorrt_llm/build"
+          provenance="$wheel_dir/provenance.env"
+          test -f "$provenance"
+          grep -Fx "build_key=$EXPECTED_BUILD_KEY" "$provenance"
+          grep -Fx "source_repository=$EXPECTED_SOURCE_REPOSITORY" "$provenance"
+          grep -Fx "source_sha=$EXPECTED_SOURCE_SHA" "$provenance"
+          grep -Fx "devel_image=$EXPECTED_DEVEL_IMAGE" "$provenance"
+          grep -Fx 'platform=linux/amd64' "$provenance"
+          grep -Fx "cuda_architectures=$CUDA_ARCHITECTURES" "$provenance"
+
+          mapfile -t wheels < <(find "$wheel_dir" -maxdepth 1 -type f -name 'tensorrt_llm*.whl' -print)
+          if [[ ${#wheels[@]} -ne 1 ]]; then
+            echo "Expected exactly one TensorRT-LLM wheel" >&2
+            exit 1
+          fi
+          expected_sha=$(sed -n 's/^wheel_sha256=//p' "$provenance")
+          actual_sha=$(sha256sum "${wheels[0]}" | awk '{print $1}')
+          test "$actual_sha" = "$expected_sha"
+
+      - name: Apply packaging transformation only to ephemeral checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 control/scripts/apply_external_wheel_stage.py source/docker/Dockerfile.multi
+          git -C source diff --check
+          changed=$(git -C source diff --name-only)
+          if [[ "$changed" != docker/Dockerfile.multi ]]; then
+            echo "Packaging transformation changed unexpected product files: $changed" >&2
+            exit 1
+          fi
+
+      - name: Assemble and publish release image without native compilation
+        id: runtime
+        uses: docker/build-push-action@v6
+        with:
+          context: source
+          file: source/docker/Dockerfile.multi
+          target: release
+          platforms: linux/amd64
+          push: true
+          pull: true
+          tags: ${{ steps.identity.outputs.runtime_image }}
+          build-args: |
+            DEVEL_IMAGE=${{ inputs.devel_image }}
+            WHEEL_IMAGE=${{ inputs.wheel_image }}
+            GIT_COMMIT=${{ inputs.source_sha }}
+            TRT_LLM_VER=${{ steps.identity.outputs.version }}
+          labels: |
+            org.opencontainers.image.revision=${{ inputs.source_sha }}
+            org.opencontainers.image.source=https://github.com/${{ inputs.source_repository }}
+            org.opencontainers.image.version=${{ steps.identity.outputs.version }}
+            com.nvidia.trtllm.build-control-revision=${{ github.sha }}
+            com.nvidia.trtllm.cuda-architectures=${{ env.CUDA_ARCHITECTURES }}
+            com.nvidia.trtllm.devel-image=${{ inputs.devel_image }}
+            com.nvidia.trtllm.packaging-transform-sha256=${{ steps.identity.outputs.packaging_transform_sha }}
+            com.nvidia.trtllm.wheel-image=${{ inputs.wheel_image }}
+            com.nvidia.trtllm.build-key=${{ inputs.build_key }}
+          cache-from: type=gha,scope=tensorrt-llm-runtime-sm90-amd64
+          cache-to: type=gha,mode=max,scope=tensorrt-llm-runtime-sm90-amd64
+
+      - name: Run no-GPU Stage 0 suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifact_dir="$RUNNER_TEMP/tensorrt-llm-sm90"
+          image='${{ steps.identity.outputs.runtime_image }}@${{ steps.runtime.outputs.digest }}'
+          docker pull "$image"
+          docker run --rm \
+            --entrypoint bash \
+            --volume "$GITHUB_WORKSPACE/source/tests:/workspace/tests:ro" \
+            --volume "$GITHUB_WORKSPACE/source/pyproject.toml:/workspace/pyproject.toml:ro" \
+            --volume "$artifact_dir:/artifacts" \
+            --workdir /workspace \
+            "$image" \
+            -lc 'set -euo pipefail
+              python3 -m pip install \
+                "pytest>=8.4,<9.1" \
+                pytest-asyncio \
+                pytest-env \
+                pytest-mock \
+                pytest-timeout==2.4.0 \
+                pyyaml
+              python3 -m pytest -q \
+                tests/unittest/llmapi/test_wide_ep_fault_tolerance_args.py \
+                tests/unittest/_torch/distributed/test_membership.py \
+                tests/unittest/_torch/pyexecutor/test_rank_failure_recovery.py \
+                tests/unittest/llmapi/test_node_supervisor.py \
+                tests/unittest/serve/test_fault_tolerance_health.py \
+                2>&1 | tee /artifacts/stage0.log'
+
+      - name: Record immutable provenance
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifact_dir="$RUNNER_TEMP/tensorrt-llm-sm90"
+          mkdir -p "$artifact_dir"
+          {
+            echo "source_repository=${{ inputs.source_repository }}"
+            echo "source_ref=${{ inputs.source_ref }}"
+            echo "source_sha=${{ inputs.source_sha }}"
+            echo "build_control_sha=${{ github.sha }}"
+            echo "workflow_run=https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo "build_key=${{ inputs.build_key }}"
+            echo "packaging_transform_sha256=${{ steps.identity.outputs.packaging_transform_sha }}"
+            echo "devel_image=${{ inputs.devel_image }}"
+            echo "wheel_image=${{ inputs.wheel_image }}"
+            echo "runtime_image=${{ steps.identity.outputs.runtime_image }}@${{ steps.runtime.outputs.digest }}"
+            echo "platform=linux/amd64"
+            echo "cuda_architectures=${CUDA_ARCHITECTURES}"
+            echo "modal_gpu=none"
+          } > "$artifact_dir/image-provenance.env"
+
+      - name: Upload logs and provenance
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: tensorrt-llm-sm90-package-${{ steps.identity.outputs.short_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tensorrt-llm-sm90
+          if-no-files-found: warn
+          retention-days: 30

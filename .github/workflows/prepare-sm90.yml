@@ -1,0 +1,195 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Prepare pinned TensorRT-LLM SM90 build
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repository:
+        description: Allowlisted public TensorRT-LLM source repository
+        required: true
+        default: tryambak2019/TensorRT-LLM
+      source_ref:
+        description: Branch or pull-request ref containing the product source
+        required: true
+        default: tensortllm-wide-ep-ft-m1-product
+      source_sha:
+        description: Exact product source SHA
+        required: true
+        default: d93f07bc00a17aaa6f089f44b2c9960b195d975f
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: tensorrt-llm-sm90-prepare-${{ inputs.source_repository }}-${{ inputs.source_sha }}
+  cancel-in-progress: false
+
+env:
+  BUILD_PROTOCOL_VERSION: '2'
+  CUDA_ARCHITECTURES: '90'
+
+jobs:
+  prepare:
+    name: Build public reusable AMD64 development image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    steps:
+      - name: Validate source trust boundary
+        shell: bash
+        env:
+          REQUESTED_SOURCE_REF: ${{ inputs.source_ref }}
+          REQUESTED_SOURCE_REPOSITORY: ${{ inputs.source_repository }}
+          REQUESTED_SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          case "$REQUESTED_SOURCE_REPOSITORY" in
+            NVIDIA/TensorRT-LLM|tryambak2019/TensorRT-LLM) ;;
+            *) echo "Source repository is outside the trust boundary." >&2; exit 1 ;;
+          esac
+          if [[ ! "$REQUESTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "source_sha must be a full lowercase commit SHA" >&2
+            exit 1
+          fi
+          if [[ ! "$REQUESTED_SOURCE_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$ ]] \
+              || [[ "$REQUESTED_SOURCE_REF" == *..* ]]; then
+            echo "source_ref contains unsupported characters" >&2
+            exit 1
+          fi
+
+      - name: Check out pinned public product source
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ inputs.source_repository }}
+          ref: ${{ inputs.source_ref }}
+          path: source
+          fetch-depth: 1
+          submodules: recursive
+          lfs: true
+
+      - name: Verify source and define development image
+        id: identity
+        shell: bash
+        working-directory: source
+        env:
+          REQUESTED_SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          if [[ "$actual" != "$REQUESTED_SOURCE_SHA" ]]; then
+            echo "Checked out $actual instead of $REQUESTED_SOURCE_SHA" >&2
+            exit 1
+          fi
+          test -z "$(git status --short)"
+
+          owner=$(printf '%s' '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')
+          short_sha=${actual:0:12}
+          version=$(python3 -c 'from pathlib import Path; scope = {}; exec(Path("tensorrt_llm/version.py").read_text(), scope); print(scope["__version__"])')
+          devel_image="ghcr.io/${owner}/tensorrt-llm-devel-amd64:source-${short_sha}-run-${{ github.run_id }}-${{ github.run_attempt }}"
+
+          echo "owner=$owner" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$short_sha" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "devel_image=$devel_image" >> "$GITHUB_OUTPUT"
+
+      - name: Reclaim runner disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          docker system df
+          df -h /
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and publish reusable development image
+        id: devel
+        uses: docker/build-push-action@v6
+        with:
+          context: source
+          file: source/docker/Dockerfile.multi
+          target: devel
+          platforms: linux/amd64
+          push: true
+          pull: true
+          tags: ${{ steps.identity.outputs.devel_image }}
+          build-args: |
+            GIT_COMMIT=${{ inputs.source_sha }}
+            TRT_LLM_VER=${{ steps.identity.outputs.version }}
+          labels: |
+            org.opencontainers.image.revision=${{ inputs.source_sha }}
+            org.opencontainers.image.source=https://github.com/${{ inputs.source_repository }}
+            org.opencontainers.image.version=${{ steps.identity.outputs.version }}
+            com.nvidia.trtllm.artifact-kind=devel
+            com.nvidia.trtllm.platform=linux/amd64
+          secrets: |
+            github_clone_token=${{ github.token }}
+          cache-from: type=gha,scope=tensorrt-llm-devel-amd64
+          cache-to: type=gha,mode=max,scope=tensorrt-llm-devel-amd64
+
+      - name: Write immutable prepare manifest
+        shell: bash
+        env:
+          DEVEL_DIGEST: ${{ steps.devel.outputs.digest }}
+          DEVEL_IMAGE: ${{ steps.identity.outputs.devel_image }}
+          OWNER: ${{ steps.identity.outputs.owner }}
+          TRT_LLM_VERSION: ${{ steps.identity.outputs.version }}
+        run: |
+          set -euo pipefail
+          identity=$(printf '%s\n' \
+            "protocol=${BUILD_PROTOCOL_VERSION}" \
+            "repository=${{ inputs.source_repository }}" \
+            "source=${{ inputs.source_sha }}" \
+            "platform=linux/amd64" \
+            "cuda=${CUDA_ARCHITECTURES}" \
+            "devel=${DEVEL_DIGEST}")
+          digest=$(printf '%s' "$identity" | sha256sum | awk '{print $1}')
+          build_key="sm90-amd64-${digest}"
+          mkdir -p "$RUNNER_TEMP/tensorrt-llm-sm90-prepare"
+          {
+            echo "build_protocol_version=${BUILD_PROTOCOL_VERSION}"
+            echo "build_key=${build_key}"
+            echo "source_repository=${{ inputs.source_repository }}"
+            echo "source_ref=${{ inputs.source_ref }}"
+            echo "source_sha=${{ inputs.source_sha }}"
+            echo "tensorrt_llm_version=${TRT_LLM_VERSION}"
+            echo "devel_image=${DEVEL_IMAGE}@${DEVEL_DIGEST}"
+            echo "wheel_image_repository=ghcr.io/${OWNER}/tensorrt-llm-wheel-sm90-amd64"
+            echo "platform=linux/amd64"
+            echo "cuda_architectures=${CUDA_ARCHITECTURES}"
+            echo "build_control_sha=${{ github.sha }}"
+            echo "prepare_run=https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          } > "$RUNNER_TEMP/tensorrt-llm-sm90-prepare/prepare.env"
+
+      - name: Verify development image is anonymously readable
+        shell: bash
+        env:
+          DEVEL_DIGEST: ${{ steps.devel.outputs.digest }}
+          DEVEL_IMAGE: ${{ steps.identity.outputs.devel_image }}
+        run: |
+          set -euo pipefail
+          docker logout ghcr.io
+          if ! docker pull "${DEVEL_IMAGE}@${DEVEL_DIGEST}"; then
+            echo "The development package must be public before local Modal compilation." >&2
+            echo "Set tensorrt-llm-devel-amd64 visibility to public in GitHub package settings, then rerun prepare." >&2
+            exit 1
+          fi
+
+      - name: Upload prepare manifest
+        uses: actions/upload-artifact@v5
+        with:
+          name: tensorrt-llm-sm90-prepare-${{ steps.identity.outputs.short_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tensorrt-llm-sm90-prepare/prepare.env
+          if-no-files-found: error
+          retention-days: 30

@@ -32,22 +32,12 @@ def _required_environment(name: str) -> str:
 
 
 DEVEL_IMAGE = _required_environment("DEVEL_IMAGE")
-GITHUB_ACTOR = _required_environment("GITHUB_ACTOR")
-GITHUB_TOKEN = _required_environment("GITHUB_TOKEN")
-
-registry_secret = modal.Secret.from_dict(
-    {
-        "REGISTRY_USERNAME": GITHUB_ACTOR,
-        "REGISTRY_PASSWORD": GITHUB_TOKEN,
-    }
-)
-github_secret = modal.Secret.from_dict({"GITHUB_CLONE_TOKEN": GITHUB_TOKEN})
 build_volume = modal.Volume.from_name(
     "tensorrtllm-wide-ep-build-cache-v2",
     create_if_missing=True,
     version=2,
 )
-build_image = modal.Image.from_registry(DEVEL_IMAGE, secret=registry_secret)
+build_image = modal.Image.from_registry(DEVEL_IMAGE)
 app = modal.App(APP_NAME)
 
 
@@ -69,7 +59,6 @@ def _validate_inputs(
 
 @app.function(
     image=build_image,
-    secrets=[github_secret],
     volumes={CACHE_MOUNT: build_volume},
     cpu=(2.0, 4.0),
     memory=(16_384, 32_768),
@@ -123,11 +112,6 @@ mkdir -p "$source_dir" "$build_root" "$CCACHE_DIR" "$artifact_tmp"
 cd "$source_dir"
 git init
 git remote add origin "https://github.com/${SOURCE_REPOSITORY}.git"
-if [[ -n "${GITHUB_CLONE_TOKEN:-}" ]]; then
-  export GIT_CONFIG_COUNT=1
-  export GIT_CONFIG_KEY_0="url.https://x-access-token:${GITHUB_CLONE_TOKEN}@github.com/.insteadOf"
-  export GIT_CONFIG_VALUE_0=https://github.com/
-fi
 git fetch --depth=1 origin "$SOURCE_REF"
 git checkout --detach FETCH_HEAD
 
