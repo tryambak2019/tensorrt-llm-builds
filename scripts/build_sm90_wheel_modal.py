@@ -7,8 +7,10 @@
 from __future__ import annotations
 
 import os
+import platform
 import re
 import shlex
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -37,7 +39,7 @@ build_volume = modal.Volume.from_name(
     create_if_missing=True,
     version=2,
 )
-build_image = modal.Image.from_registry(DEVEL_IMAGE)
+build_image = modal.Image.from_registry(DEVEL_IMAGE).env({"DEVEL_IMAGE": DEVEL_IMAGE})
 app = modal.App(APP_NAME)
 
 
@@ -55,6 +57,27 @@ def _validate_inputs(
         raise ValueError("source_ref contains unsupported characters")
     if not re.fullmatch(r"sm90-amd64-[0-9a-f]{64}", build_key):
         raise ValueError("build_key must be a deterministic SM90 AMD64 SHA-256 key")
+
+
+@app.function(
+    image=build_image,
+    cpu=0.125,
+    memory=512,
+    timeout=60,
+    retries=0,
+    max_containers=1,
+    scaledown_window=60,
+    gpu=None,
+)
+def preflight(expected_devel_image: str) -> None:
+    """Fail cheaply before compilation if the remote image handoff is invalid."""
+    if os.environ.get("DEVEL_IMAGE") != expected_devel_image:
+        raise RuntimeError("Remote DEVEL_IMAGE does not match the local image selection")
+    if platform.machine() not in {"x86_64", "amd64"}:
+        raise RuntimeError(f"Expected an AMD64 compiler container, got {platform.machine()}")
+    missing = [name for name in ("ccache", "git", "nvcc") if shutil.which(name) is None]
+    if missing:
+        raise RuntimeError(f"Compiler image is missing required tools: {', '.join(missing)}")
 
 
 @app.function(
@@ -198,8 +221,13 @@ def main(
     source_sha: str,
     source_ref: str,
     build_key: str,
+    preflight_only: bool = False,
 ) -> None:
     """Run or resume the bounded SM90 compilation."""
     _validate_inputs(source_repository, source_sha, source_ref, build_key)
+    preflight.remote(DEVEL_IMAGE)
+    if preflight_only:
+        print("MODAL_PREFLIGHT=passed")
+        return
     artifact_path = compile_wheel.remote(source_repository, source_sha, source_ref, build_key)
     print(f"MODAL_WHEEL_ARTIFACT={shlex.quote(artifact_path)}")
